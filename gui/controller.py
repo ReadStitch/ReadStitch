@@ -19,7 +19,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtUiTools import QUiLoader
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QProgressDialog, QSizePolicy
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QProgressDialog, QSizePolicy, QSpacerItem
 
 from core.services import SettingsHandler
 from core.utils.constants import OUTPUT_SUFFIX
@@ -333,6 +333,7 @@ def _start_next_job() -> None:
         _main_window.inputField.setText(input_path)
 
     if autostart:
+        set_watermark_confirmed_for_auto_process(True)
         QTimer.singleShot(0, _launch_process)
 
 
@@ -348,6 +349,68 @@ def _maybe_auto_close() -> None:
 
 def _startup_update_check() -> None:
     _check_for_updates(silent_if_latest=True, auto_update=AUTO_UPDATE_ON_STARTUP)
+
+
+_watermark_confirmed_for_auto_process = False
+
+
+def set_watermark_confirmed_for_auto_process(val: bool = True) -> None:
+    global _watermark_confirmed_for_auto_process
+    _watermark_confirmed_for_auto_process = val
+
+
+def is_watermark_confirmed_for_auto_process() -> bool:
+    global _watermark_confirmed_for_auto_process
+    return _watermark_confirmed_for_auto_process
+
+
+def get_active_watermarks(main_window=None) -> list[str]:
+    w = main_window or _main_window
+    if w is None:
+        return []
+    active = []
+    if hasattr(w, "watermarkFullpageEnabledCheckbox") and w.watermarkFullpageEnabledCheckbox.isChecked():
+        active.append("Página Inteira")
+    if hasattr(w, "watermarkOverlayEnabledCheckbox") and w.watermarkOverlayEnabledCheckbox.isChecked():
+        active.append("Sobreposição")
+    if hasattr(w, "watermarkHeaderEnabledCheckbox") and w.watermarkHeaderEnabledCheckbox.isChecked():
+        active.append("Header (1ª imagem)")
+    if hasattr(w, "watermarkFooterEnabledCheckbox") and w.watermarkFooterEnabledCheckbox.isChecked():
+        active.append("Footer (última imagem)")
+    return active
+
+
+def confirm_active_watermarks(parent=None, action_description: str = "Deseja processar?") -> bool:
+    p = parent or _main_window
+    active = get_active_watermarks(p)
+    if not active:
+        return True
+
+    items_text = "\n".join(f"• {item}" for item in active)
+    question = action_description if action_description.endswith("?") else f"{action_description}?"
+
+    msg = (
+        f"Marcas d'água ativas:\n"
+        f"{items_text}\n\n"
+        f"{question}"
+    )
+
+    box = QMessageBox(p)
+    box.setWindowTitle("Marca d'água")
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setText(msg)
+    btn_sim = box.addButton("Sim", QMessageBox.ButtonRole.YesRole)
+    btn_nao = box.addButton("Não", QMessageBox.ButtonRole.NoRole)
+    box.setDefaultButton(btn_nao)
+
+    spacer = QSpacerItem(290, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
+    layout = box.layout()
+    if layout:
+        layout.addItem(spacer, layout.rowCount(), 0, 1, layout.columnCount())
+
+    box.exec()
+
+    return box.clickedButton() == btn_sim
 
 
 def _is_any_watermark_enabled() -> bool:
@@ -1381,6 +1444,13 @@ def _launch_process() -> None:
 
     if _process_thread.isRunning():
         return
+
+    global _watermark_confirmed_for_auto_process
+    if _watermark_confirmed_for_auto_process:
+        _watermark_confirmed_for_auto_process = False
+    else:
+        if not confirm_active_watermarks(_main_window, action_description="Deseja processar?"):
+            return
 
     _main_window.processConsoleField.clear()
 

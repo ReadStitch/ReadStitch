@@ -31,7 +31,16 @@ class ToomicsScraper(BaseScraper):
             if 'age_verification' in driver.current_url.lower():
                 logger.info(f"[{self.name}] Tela de verificação de idade detectada. Aplicando bypass...")
                 driver.execute_script(f"if (typeof Base !== 'undefined' && Base.setDisplay) {{ Base.setDisplay('A', '{target_url}'); }}")
-                time.sleep(2)
+                time.sleep(2.5)
+            else:
+                # Tratar modal in-page de verificação se estiver visível
+                driver.execute_script('''
+                    const yesBtn = Array.from(document.querySelectorAll('.modal a, .modal button, .popup a, .popup button'))
+                        .find(el => el.innerText && el.innerText.trim().toLowerCase() === 'yes' && el.offsetParent !== null);
+                    if (yesBtn) {
+                        yesBtn.click();
+                    }
+                ''')
         except Exception as e:
             logger.warning(f"[{self.name}] Erro ao tentar bypass de verificação de idade: {e}")
 
@@ -43,32 +52,57 @@ class ToomicsScraper(BaseScraper):
         if not email or not password:
             return
 
+        # Verificar se já possui cookies de autenticação válidos
+        try:
+            cookies = driver.get_cookies()
+            if any(c['name'] == 'access_token' for c in cookies):
+                self._logged_in = True
+                logger.info(f"[{self.name}] Sessão autenticada ativa detectada nos cookies.")
+                return
+        except Exception:
+            pass
+
         try:
             login_url = f"{self.base_url}/{lang}/index/login"
             logger.info(f"[{self.name}] Tentando realizar login em {login_url}...")
             driver.get(login_url)
-            time.sleep(2)
+            time.sleep(2.5)
             self._handle_age_verification(driver, login_url)
 
-            # Preencher campos de login
+            # Preencher campos de login e disparar eventos DOM reais
             driver.execute_script('''
                 const emailInput = document.querySelector('#user_id, input[name="user_id"]');
                 const passInput = document.querySelector('#user_pw, input[name="user_pw"]');
                 if (emailInput && passInput) {
                     emailInput.value = arguments[0];
+                    emailInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    emailInput.dispatchEvent(new Event('change', { bubbles: true }));
+
                     passInput.value = arguments[1];
-                    const form = emailInput.closest('form');
-                    if (form) {
-                        form.submit();
-                    } else {
-                        const submitBtn = document.querySelector('button[type="submit"], input[type="submit"], .btn-login');
-                        if (submitBtn) submitBtn.click();
-                    }
+                    passInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    passInput.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+
+                const submitBtn = document.querySelector('#login_frm button[type="submit"], button[type="submit"], .btn-login');
+                if (submitBtn) {
+                    submitBtn.click();
+                } else {
+                    const form = emailInput ? emailInput.closest('form') : null;
+                    if (form) form.submit();
                 }
             ''', email, password)
-            time.sleep(3)
-            self._logged_in = True
-            logger.info(f"[{self.name}] Formulário de login submetido.")
+            time.sleep(3.5)
+
+            # Verificar se o login foi bem sucedido
+            cookies = driver.get_cookies()
+            has_token = any(c['name'] == 'access_token' for c in cookies)
+            current_url = driver.current_url.lower()
+
+            if has_token or '/index/login' not in current_url:
+                self._logged_in = True
+                logger.info(f"[{self.name}] Login realizado com sucesso!")
+            else:
+                logger.warning(f"[{self.name}] Falha no login: credenciais rejeitadas ou página permaneceu no login.")
         except Exception as e:
             logger.warning(f"[{self.name}] Falha durante o processo de login: {e}")
 
@@ -193,6 +227,16 @@ class ToomicsScraper(BaseScraper):
         current_url = driver.current_url.lower()
         if 'popup_type/register' in current_url or '/index/login' in current_url:
             raise Exception("Capítulo VIP bloqueado. É necessário estar logado com uma conta VIP do Toomics para acessar.")
+
+        # Aguardar carregamento das imagens no DOM
+        for _ in range(12):
+            has_imgs = driver.execute_script('''
+                const imgs = document.querySelectorAll('#viewer-img img, #viewer img, .viewer-img img, .viewer-body img, .viewer img, #contents img');
+                return imgs.length > 0 && Array.from(imgs).some(img => img.getAttribute('data-src') || (img.src && !img.src.startsWith('data:')));
+            ''')
+            if has_imgs:
+                break
+            time.sleep(0.5)
 
         # Extrair links de imagens
         imgs = driver.execute_script('''

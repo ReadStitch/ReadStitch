@@ -567,6 +567,15 @@ class DownloaderController(QObject):
             QMessageBox.warning(self.w, "Aviso", "Por favor, selecione uma pasta de destino.")
             return
 
+        if self.dlAutoProcessCheckbox.isChecked():
+            from gui.controller import confirm_active_watermarks, set_watermark_confirmed_for_auto_process
+            if not confirm_active_watermarks(self.w, action_description="Deseja baixar e processar?"):
+                return
+            set_watermark_confirmed_for_auto_process(True)
+        else:
+            from gui.controller import set_watermark_confirmed_for_auto_process
+            set_watermark_confirmed_for_auto_process(False)
+
         url = self.w.dlUrlField.text().strip()
         if getattr(self, "_fetched_series_title", None):
             series_name = self._fetched_series_title
@@ -632,9 +641,13 @@ class DownloaderController(QObject):
             self.w.mainTabWidget.setCurrentIndex(0) # Go to basic tab
             self.w.startProcessButton.click()
         else:
+            from gui.controller import set_watermark_confirmed_for_auto_process
+            set_watermark_confirmed_for_auto_process(False)
             QMessageBox.information(self.w, "Sucesso", "Todos os capítulos selecionados foram baixados com sucesso!")
 
     def on_dl_error(self, err):
+        from gui.controller import set_watermark_confirmed_for_auto_process
+        set_watermark_confirmed_for_auto_process(False)
         self.w.dlDownloadButton.setEnabled(True)
         self.w.dlDownloadButton.setText("Baixar Capítulos Selecionados")
         self.dlStatusLabel.setText("Erro no download.")
