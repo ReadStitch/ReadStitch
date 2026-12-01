@@ -228,42 +228,129 @@ class ToomicsScraper(BaseScraper):
         if 'popup_type/register' in current_url or '/index/login' in current_url:
             raise Exception("Capítulo VIP bloqueado. É necessário estar logado com uma conta VIP do Toomics para acessar.")
 
-        # Aguardar carregamento das imagens no DOM
-        for _ in range(12):
-            has_imgs = driver.execute_script('''
-                const imgs = document.querySelectorAll('#viewer-img img, #viewer img, .viewer-img img, .viewer-body img, .viewer img, #contents img');
-                return imgs.length > 0 && Array.from(imgs).some(img => img.getAttribute('data-src') || (img.src && !img.src.startsWith('data:')));
+        # Aguardar carregamento completo da página e estabilização das imagens no DOM
+        prev_count = -1
+        stable_ticks = 0
+        for _ in range(30):  # até ~15s
+            state = driver.execute_script('''
+                const viewerImgs = document.querySelectorAll('#viewer-img img');
+                const imgs = viewerImgs.length > 0
+                    ? viewerImgs
+                    : document.querySelectorAll('#viewer img, .viewer-img img, .viewer-body img, .viewer img, #contents img');
+                const validCount = Array.from(imgs).filter(
+                    img => img.getAttribute('data-src')
+                        || img.getAttribute('data-original')
+                        || (img.src && !img.src.startsWith('data:'))
+                ).length;
+                const hasLast = !!document.querySelector('#viewer-img img.last_image');
+                return {
+                    url: window.location.href.toLowerCase(),
+                    readyState: document.readyState,
+                    total: imgs.length,
+                    validCount: validCount,
+                    hasLast: hasLast
+                };
             ''')
-            if has_imgs:
-                break
+            cur_url = state.get('url', '')
+            if 'popup_type/register' in cur_url or '/index/login' in cur_url:
+                raise Exception("Capítulo VIP bloqueado. É necessário estar logado com uma conta VIP do Toomics para acessar.")
+            if 'age_verification' in cur_url:
+                time.sleep(0.5)
+                continue
+
+            valid_count = state.get('validCount', 0)
+            ready = state.get('readyState') == 'complete'
+
+            if ready and valid_count > 0:
+                if state.get('hasLast') and valid_count == state.get('total'):
+                    break
+                if valid_count == prev_count:
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        break
+                else:
+                    stable_ticks = 0
+                prev_count = valid_count
+
             time.sleep(0.5)
 
-        # Extrair links de imagens
-        imgs = driver.execute_script('''
-            const selectors = '#viewer-img img, #viewer img, .viewer-img img, .viewer-body img, .viewer img, #contents img';
-            const elements = Array.from(document.querySelectorAll(selectors));
-            return elements.map(img => {
-                return img.getAttribute('data-src') || img.getAttribute('data-original') || (!img.src.startsWith('data:') ? img.src : null);
-            }).filter(Boolean);
+        # Sincronizar User-Agent e Referer do capítulo para o download das imagens
+        try:
+            ua = driver.execute_script("return navigator.userAgent;")
+            if ua:
+                self.headers['User-Agent'] = ua
+        except Exception:
+            pass
+        self.headers['Referer'] = chapter_url
+
+        # Extrair links de imagens priorizando #viewer-img (contém apenas as fatias do capítulo)
+        extract_result = driver.execute_script('''
+            const viewerContainerImgs = Array.from(document.querySelectorAll('#viewer-img img'));
+            const fromPrimary = viewerContainerImgs.length > 0;
+            const elements = fromPrimary
+                ? viewerContainerImgs
+                : Array.from(document.querySelectorAll('#viewer img, .viewer-img img, .viewer-body img, .viewer img, #contents img'));
+
+            const urls = elements.map(img => {
+                const raw = img.getAttribute('data-src')
+                    || img.getAttribute('data-original')
+                    || (img.src && !img.src.startsWith('data:') ? img.src : null);
+                return raw ? raw.trim() : null;
+            });
+
+            return { fromPrimary: fromPrimary, totalElements: elements.length, urls: urls };
         ''')
 
+        from_primary = extract_result.get('fromPrimary', False)
+        total_elements = extract_result.get('totalElements', 0)
+        raw_urls = extract_result.get('urls', [])
+
         filtered = []
-        for img in imgs:
-            if not isinstance(img, str) or not img.startswith('http'):
+        seen = set()
+        for img in raw_urls:
+            if not isinstance(img, str) or not img:
                 continue
+            if img.startswith('//'):
+                img = 'https:' + img
+            elif img.startswith('/'):
+                img = f"{self.base_url}{img}"
+            if not img.startswith('http'):
+                continue
+
             img_lower = img.lower()
-            # Ignora ícones, banners e miniaturas
-            if any(ign in img_lower for ign in ['logo', 'banner', 'icon', 'arrow', 'btn', 'thumb']):
-                continue
-            if 'toon-g' in img_lower or 'toomics' in img_lower:
+            # Quando extraído de #viewer-img, não aplicar blacklist genérica de substrings
+            # ('btn', 'icon', 'logo', etc.), pois o token Base64url de /toon-g/<token>
+            # pode conter essas sequências aleatoriamente e causar falsos positivos.
+            if from_primary:
+                if '/assets/' in img_lower:
+                    continue
+            else:
+                if '/assets/' in img_lower or 'thumb-g' in img_lower:
+                    continue
+                if '/toon-g/' not in img_lower:
+                    if any(ign in img_lower for ign in ['logo', 'banner', 'icon', 'arrow', 'btn', 'thumb']):
+                        continue
+                if 'toon-g' not in img_lower and 'toomics' not in img_lower:
+                    continue
+
+            if img not in seen:
+                seen.add(img)
                 filtered.append(img)
 
         if not filtered:
-            # Fallback para qualquer imagem encontrada nos selectors se o filtro foi rigoroso demais
-            filtered = [i for i in imgs if isinstance(i, str) and i.startswith('http')]
+            # Fallback para qualquer URL http encontrada se o filtro foi rigoroso demais
+            for img in raw_urls:
+                if isinstance(img, str) and img.startswith('http') and img not in seen:
+                    seen.add(img)
+                    filtered.append(img)
 
         if not filtered:
             raise Exception("Nenhuma imagem encontrada no capítulo do Toomics.")
+
+        if from_primary and len(filtered) < total_elements:
+            logger.warning(
+                f"[{self.name}] Aviso: {total_elements} tags <img> em #viewer-img, mas apenas {len(filtered)} URLs válidas extraídas."
+            )
 
         logger.info(f"[{self.name}] {len(filtered)} imagens encontradas.")
         return filtered
