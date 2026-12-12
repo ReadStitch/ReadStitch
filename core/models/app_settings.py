@@ -52,8 +52,12 @@ class AppSettings:
     aniargos_password: str = ""
     asura_email: str = ""
     asura_password: str = ""
+    takecomic_email: str = ""
+    takecomic_password: str = ""
     kakao_email: str = ""
     kakao_password: str = ""
+    toomics_email: str = ""
+    toomics_password: str = ""
     last_login_site: str = "Piccoma"
 
     gemini_api_key: str = ""

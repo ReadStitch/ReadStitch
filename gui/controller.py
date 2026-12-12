@@ -533,46 +533,8 @@ def _on_load() -> None:
     else:
         _main_window.typeButton.setChecked(True)
         
-    _main_window.loginSiteCombo.setCurrentText(_settings.load("last_login_site"))
-    def on_login_site_changed(text):
-        if text == "Piccoma":
-            _main_window.loginEmailInput.setText(_settings.load("piccoma_email"))
-            _main_window.loginPassInput.setText(_settings.load("piccoma_password"))
-        elif text == "Verdinha":
-            _main_window.loginEmailInput.setText(_settings.load("verdinha_email"))
-            _main_window.loginPassInput.setText(_settings.load("verdinha_password"))
-        elif text == "Mediocretoons":
-            _main_window.loginEmailInput.setText(_settings.load("mediocre_email"))
-            _main_window.loginPassInput.setText(_settings.load("mediocre_password"))
-        elif text == "Empreguetes":
-            _main_window.loginEmailInput.setText(_settings.load("empreguetes_email"))
-            _main_window.loginPassInput.setText(_settings.load("empreguetes_password"))
-        elif text == "Tiraninha":
-            _main_window.loginEmailInput.setText(_settings.load("tiraninha_email"))
-            _main_window.loginPassInput.setText(_settings.load("tiraninha_password"))
-        elif text == "Comikey":
-            _main_window.loginEmailInput.setText(_settings.load("comikey_email"))
-            _main_window.loginPassInput.setText(_settings.load("comikey_password"))
-        elif text == "Blackout Comics":
-            _main_window.loginEmailInput.setText(_settings.load("blackout_email"))
-            _main_window.loginPassInput.setText(_settings.load("blackout_password"))
-        elif text == "AniArgos":
-            _main_window.loginEmailInput.setText(_settings.load("aniargos_email"))
-            _main_window.loginPassInput.setText(_settings.load("aniargos_password"))
-        elif text == "Asura Scans":
-            _main_window.loginEmailInput.setText(_settings.load("asura_email"))
-            _main_window.loginPassInput.setText(_settings.load("asura_password"))
-        elif text == "TakeComic":
-            _main_window.loginEmailInput.setText(_settings.load("takecomic_email"))
-            _main_window.loginPassInput.setText(_settings.load("takecomic_password"))
-        elif text == "KakaoPage":
-            _main_window.loginEmailInput.setText(_settings.load("kakao_email"))
-            _main_window.loginPassInput.setText(_settings.load("kakao_password"))
-        elif text == "Toomics":
-            _main_window.loginEmailInput.setText(_settings.load("toomics_email"))
-            _main_window.loginPassInput.setText(_settings.load("toomics_password"))
-
-    on_login_site_changed(_main_window.loginSiteCombo.currentText())
+    _main_window.loginSiteCombo.setCurrentText(_settings.load("last_login_site") or "Piccoma")
+    _load_login_fields_for_site(_main_window.loginSiteCombo.currentText())
     _main_window.parallelProcessingCheckbox.setChecked(
         _settings.load("parallel_processing")
     )
@@ -602,6 +564,38 @@ def _on_load() -> None:
     _toggle_footer_options(_settings.load("watermark_footer_enabled"))
 
 
+_LOGIN_SITE_KEYS: dict[str, tuple[str, str]] = {
+    "Piccoma": ("piccoma_email", "piccoma_password"),
+    "Verdinha": ("verdinha_email", "verdinha_password"),
+    "Mediocretoons": ("mediocre_email", "mediocre_password"),
+    "Empreguetes": ("empreguetes_email", "empreguetes_password"),
+    "Tiraninha": ("tiraninha_email", "tiraninha_password"),
+    "Comikey": ("comikey_email", "comikey_password"),
+    "Blackout Comics": ("blackout_email", "blackout_password"),
+    "AniArgos": ("aniargos_email", "aniargos_password"),
+    "Asura Scans": ("asura_email", "asura_password"),
+    "TakeComic": ("takecomic_email", "takecomic_password"),
+    "KakaoPage": ("kakao_email", "kakao_password"),
+    "Toomics": ("toomics_email", "toomics_password"),
+}
+
+
+def _load_login_fields_for_site(site: str) -> None:
+    keys = _LOGIN_SITE_KEYS.get(site)
+    if not keys:
+        return
+    email_val = _settings.load(keys[0], "") or ""
+    pass_val = _settings.load(keys[1], "") or ""
+    _main_window.loginEmailInput.blockSignals(True)
+    _main_window.loginPassInput.blockSignals(True)
+    try:
+        _main_window.loginEmailInput.setText(email_val)
+        _main_window.loginPassInput.setText(pass_val)
+    finally:
+        _main_window.loginEmailInput.blockSignals(False)
+        _main_window.loginPassInput.blockSignals(False)
+
+
 def _bind_signals() -> None:
     w = _main_window
     w.inputField.textChanged.connect(_input_field_changed)
@@ -620,95 +614,19 @@ def _bind_signals() -> None:
     )
     def on_login_site_changed(text):
         _settings.save("last_login_site", text)
-        if text == "Piccoma":
-            _main_window.loginEmailInput.setText(_settings.load("piccoma_email"))
-            _main_window.loginPassInput.setText(_settings.load("piccoma_password"))
-        elif text == "Verdinha":
-            _main_window.loginEmailInput.setText(_settings.load("verdinha_email"))
-            _main_window.loginPassInput.setText(_settings.load("verdinha_password"))
-        elif text == "Mediocretoons":
-            _main_window.loginEmailInput.setText(_settings.load("mediocre_email"))
-            _main_window.loginPassInput.setText(_settings.load("mediocre_password"))
-        elif text == "Empreguetes":
-            _main_window.loginEmailInput.setText(_settings.load("empreguetes_email"))
-            _main_window.loginPassInput.setText(_settings.load("empreguetes_password"))
-        elif text == "Tiraninha":
-            _main_window.loginEmailInput.setText(_settings.load("tiraninha_email"))
-            _main_window.loginPassInput.setText(_settings.load("tiraninha_password"))
-        elif text == "Comikey":
-            _main_window.loginEmailInput.setText(_settings.load("comikey_email"))
-            _main_window.loginPassInput.setText(_settings.load("comikey_password"))
-        elif text == "Blackout Comics":
-            _main_window.loginEmailInput.setText(_settings.load("blackout_email"))
-            _main_window.loginPassInput.setText(_settings.load("blackout_password"))
-        elif text == "AniArgos":
-            _main_window.loginEmailInput.setText(_settings.load("aniargos_email"))
-            _main_window.loginPassInput.setText(_settings.load("aniargos_password"))
-        elif text == "Asura Scans":
-            _main_window.loginEmailInput.setText(_settings.load("asura_email"))
-            _main_window.loginPassInput.setText(_settings.load("asura_password"))
-        elif text == "KakaoPage":
-            _main_window.loginEmailInput.setText(_settings.load("kakao_email"))
-            _main_window.loginPassInput.setText(_settings.load("kakao_password"))
-        elif text == "Toomics":
-            _main_window.loginEmailInput.setText(_settings.load("toomics_email"))
-            _main_window.loginPassInput.setText(_settings.load("toomics_password"))
+        _load_login_fields_for_site(text)
 
     w.loginSiteCombo.currentTextChanged.connect(on_login_site_changed)
 
     def on_login_email_changed(text):
-        site = w.loginSiteCombo.currentText()
-        if site == "Piccoma":
-            _settings.save("piccoma_email", text)
-        elif site == "Verdinha":
-            _settings.save("verdinha_email", text)
-        elif site == "Mediocretoons":
-            _settings.save("mediocre_email", text)
-        elif site == "Empreguetes":
-            _settings.save("empreguetes_email", text)
-        elif site == "Tiraninha":
-            _settings.save("tiraninha_email", text)
-        elif site == "Comikey":
-            _settings.save("comikey_email", text)
-        elif site == "Blackout Comics":
-            _settings.save("blackout_email", text)
-        elif site == "AniArgos":
-            _settings.save("aniargos_email", text)
-        elif site == "Asura Scans":
-            _settings.save("asura_email", text)
-        elif site == "TakeComic":
-            _settings.save("takecomic_email", text)
-        elif site == "KakaoPage":
-            _settings.save("kakao_email", text)
-        elif site == "Toomics":
-            _settings.save("toomics_email", text)
+        keys = _LOGIN_SITE_KEYS.get(w.loginSiteCombo.currentText())
+        if keys:
+            _settings.save(keys[0], text)
 
     def on_login_pass_changed(text):
-        site = w.loginSiteCombo.currentText()
-        if site == "Piccoma":
-            _settings.save("piccoma_password", text)
-        elif site == "Verdinha":
-            _settings.save("verdinha_password", text)
-        elif site == "Mediocretoons":
-            _settings.save("mediocre_password", text)
-        elif site == "Empreguetes":
-            _settings.save("empreguetes_password", text)
-        elif site == "Tiraninha":
-            _settings.save("tiraninha_password", text)
-        elif site == "Comikey":
-            _settings.save("comikey_password", text)
-        elif site == "Blackout Comics":
-            _settings.save("blackout_password", text)
-        elif site == "AniArgos":
-            _settings.save("aniargos_password", text)
-        elif site == "Asura Scans":
-            _settings.save("asura_password", text)
-        elif site == "TakeComic":
-            _settings.save("takecomic_password", text)
-        elif site == "KakaoPage":
-            _settings.save("kakao_password", text)
-        elif site == "Toomics":
-            _settings.save("toomics_password", text)
+        keys = _LOGIN_SITE_KEYS.get(w.loginSiteCombo.currentText())
+        if keys:
+            _settings.save(keys[1], text)
 
     w.loginEmailInput.textChanged.connect(on_login_email_changed)
     w.loginPassInput.textChanged.connect(on_login_pass_changed)

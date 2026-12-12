@@ -45,10 +45,20 @@ class ToomicsScraper(BaseScraper):
             logger.warning(f"[{self.name}] Erro ao tentar bypass de verificação de idade: {e}")
 
     def _login_if_needed(self, driver, lang: str = "en"):
-        if not self.credentials or self._logged_in:
+        if self._logged_in:
             return
 
-        email, password = self.credentials
+        email, password = ("", "")
+        if self.credentials:
+            email, password = self.credentials
+        if not email or not password:
+            try:
+                from core.services.settings_handler import SettingsHandler
+                settings = SettingsHandler()
+                email = email or settings.load("toomics_email", "") or ""
+                password = password or settings.load("toomics_password", "") or ""
+            except Exception:
+                pass
         if not email or not password:
             return
 
