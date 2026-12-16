@@ -1,7 +1,10 @@
 """Image loading and saving with controlled parallelism."""
+import ctypes
+import gc
 import io
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import cpu_count
 
 from PIL import Image as pil
@@ -16,8 +19,38 @@ from ..utils.constants import PHOTOSHOP_FILE_TYPES
 _MAX_PIL_IMAGE_DIMENSION = 30000
 # Limit workers to prevent system overload
 _MAX_LOAD_WORKERS_LIMIT = 16
+_MAX_PSD_LOAD_WORKERS_LIMIT = 3
+_PSD_ESTIMATED_RAM_BYTES = int(1.5 * 1024 * 1024 * 1024)  # ~1.5 GB per concurrent PSD composite
+_PSD_MIN_FREE_RAM_RESERVE_BYTES = int(1.5 * 1024 * 1024 * 1024)  # Keep ~1.5 GB headroom for OS/app
 _MAX_SAVE_WORKERS_LIMIT = 20
 _DEFAULT_TIMEOUT_SECONDS = 5  # 5 seconds per operation
+
+
+def _get_available_memory_bytes() -> int | None:
+    """Return available physical memory in bytes on Windows, or None if unavailable."""
+    if os.name != "nt":
+        return None
+    try:
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullAvailPhys)
+    except Exception:
+        return None
+    return None
 
 
 def _read_int_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -42,46 +75,64 @@ def _should_fallback_from_jpeg(img: pil.Image) -> bool:
     return max(img.size) > _MAX_PIL_IMAGE_DIMENSION
 
 
-def _load_image_worker(args: tuple) -> tuple[bool, str, bytes | None, str | None]:
-    """Worker function to load a single image and return (ok, path, bytes, err).
-
-    Must be a module-level function so it is picklable by ProcessPoolExecutor.
-    """
-    img_path, psd_first_layer_only = args
+def _decode_image(img_path: str, psd_first_layer_only: bool) -> pil.Image:
+    """Decode a single image file (standard or PSD/PSB) into an RGB/RGBA PIL Image."""
     ext = os.path.splitext(img_path)[1].lower()
-
-    try:
-        if ext not in PHOTOSHOP_FILE_TYPES:
-            image = pil.open(img_path)
-            image.load()
-        else:
-            psd = PSDImage.open(img_path)
+    if ext not in PHOTOSHOP_FILE_TYPES:
+        image = pil.open(img_path)
+        image.load()
+    else:
+        psd = PSDImage.open(img_path)
+        try:
             if psd_first_layer_only and len(psd) > 0:
                 image = psd[0].topil()
-                if image is None and hasattr(psd[0], 'composite'):
+                if image is None and hasattr(psd[0], "composite"):
                     image = psd[0].composite()
             else:
                 image = psd.topil()
                 if image is None:
                     image = psd.composite()
+        finally:
+            # Release PSD layer buffers immediately before any further allocation
+            del psd
 
-        if image is None:
-            raise ValueError(f"Unable to decode image: {img_path}")
+    if image is None:
+        raise ValueError(f"Unable to decode image: {img_path}")
 
-        if image.mode not in ("RGB", "RGBA"):
-            image = image.convert("RGB")
-
-        buf = io.BytesIO()
-        image.save(buf, format="PNG")
+    if image.mode not in ("RGB", "RGBA"):
+        converted = image.convert("RGB")
         try:
             image.close()
         except Exception:
             pass
-        return True, img_path, buf.getvalue(), None
+        image = converted
+
+    return image
+
+
+def _load_image_worker(args: tuple) -> tuple[bool, str, bytes | None, str | None, bool]:
+    """Worker function to load a single image and return (ok, path, bytes, err, is_oom).
+
+    Must be a module-level function so it is picklable by ProcessPoolExecutor.
+    """
+    img_path, psd_first_layer_only = args
+
+    try:
+        image = _decode_image(img_path, psd_first_layer_only)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG", compress_level=1)
+        try:
+            image.close()
+        except Exception:
+            pass
+        return True, img_path, buf.getvalue(), None, False
+    except MemoryError as exc:
+        gc.collect()
+        return False, img_path, None, repr(exc), True
     except (UnidentifiedImageError, OSError, ValueError) as exc:
-        return False, img_path, None, str(exc)
+        return False, img_path, None, str(exc), False
     except Exception as exc:
-        return False, img_path, None, repr(exc)
+        return False, img_path, None, repr(exc), False
 
 
 class ImageHandler:
@@ -136,19 +187,71 @@ class ImageHandler:
             maximum=9,
         )
 
+    def _resolve_load_workers(self, img_paths: list[str]) -> int:
+        """Choose a safe number of load workers, throttling PSD/PSB folders by RAM."""
+        if not img_paths:
+            return 1
+
+        workers = max(1, min(self.max_workers, len(img_paths)))
+        has_psd = any(
+            os.path.splitext(p)[1].lower() in PHOTOSHOP_FILE_TYPES
+            for p in img_paths
+        )
+        if not has_psd:
+            return workers
+
+        psd_limit = _read_int_env(
+            "ReadStitch_PSD_LOAD_WORKERS",
+            default=_MAX_PSD_LOAD_WORKERS_LIMIT,
+            minimum=1,
+            maximum=_MAX_LOAD_WORKERS_LIMIT,
+        )
+        workers = min(workers, psd_limit)
+
+        avail_bytes = _get_available_memory_bytes()
+        if avail_bytes is not None:
+            usable = max(0, avail_bytes - _PSD_MIN_FREE_RAM_RESERVE_BYTES)
+            ram_workers = max(1, usable // _PSD_ESTIMATED_RAM_BYTES)
+            workers = min(workers, ram_workers)
+
+        return max(1, workers)
+
+    @staticmethod
+    def _decode_sequential_into(
+        indices: list[int],
+        img_paths: list[str],
+        images: list[pil.Image | None],
+        errors: list[str],
+        psd_first_layer_only: bool,
+    ) -> None:
+        """Decode the given indices one by one in-process to minimize peak RAM."""
+        for idx in indices:
+            path = img_paths[idx]
+            is_psd = os.path.splitext(path)[1].lower() in PHOTOSHOP_FILE_TYPES
+            try:
+                images[idx] = _decode_image(path, psd_first_layer_only)
+            except (UnidentifiedImageError, OSError, ValueError) as exc:
+                errors.append(f"{path}: {exc}")
+            except Exception as exc:
+                errors.append(f"{path}: {exc!r}")
+            finally:
+                if is_psd:
+                    gc.collect()
+
     @logFunc(inclass=True)
     def load(
         self,
         workdirectory: WorkDirectory,
         psd_first_layer_only: bool = False,
     ) -> list[pil.Image]:
-        """Load all images in *workdirectory* using processes for true parallelism.
+        """Load all images in *workdirectory* with memory-aware parallelism.
 
-        Uses ProcessPoolExecutor because PSD compositing is highly CPU-bound
-        and blocks the GIL if run in ThreadPoolExecutor.
+        Uses ProcessPoolExecutor for multi-worker decoding (PSD compositing is
+        CPU-bound and holds the GIL), throttles concurrency for PSD/PSB folders
+        based on available RAM, and falls back to sequential in-process loading
+        for any file that hits MemoryError or worker crash.
         Raises RuntimeError if any file is invalid/corrupted.
         """
-        from concurrent.futures import ProcessPoolExecutor, as_completed
         img_paths = [
             os.path.join(workdirectory.input_path, f)
             for f in workdirectory.input_files
@@ -157,27 +260,65 @@ class ImageHandler:
         images: list[pil.Image | None] = [None] * len(img_paths)
         errors: list[str] = []
 
-        # Create args for the worker
-        worker_args = [(path, psd_first_layer_only) for path in img_paths]
-        
-        path_to_idx = {path: i for i, path in enumerate(img_paths)}
+        effective_workers = self._resolve_load_workers(img_paths)
 
-        with ProcessPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = [
-                executor.submit(_load_image_worker, arg)
-                for arg in worker_args
-            ]
-            for fut in as_completed(futures):
-                try:
-                    ok, path, img_bytes, err = fut.result()
-                    if ok and img_bytes is not None:
-                        idx = path_to_idx[path]
-                        images[idx] = pil.open(io.BytesIO(img_bytes))
-                        images[idx].load()
-                    else:
-                        errors.append(f"{path}: {err}")
-                except Exception as exc:
-                    errors.append(f"Worker crashed: {exc}")
+        if effective_workers <= 1:
+            self._decode_sequential_into(
+                list(range(len(img_paths))),
+                img_paths,
+                images,
+                errors,
+                psd_first_layer_only,
+            )
+        else:
+            worker_args = [(path, psd_first_layer_only) for path in img_paths]
+            path_to_idx = {path: i for i, path in enumerate(img_paths)}
+            oom_retry_indices: set[int] = set()
+            failed_non_oom_indices: set[int] = set()
+            pool_broken = False
+
+            try:
+                with ProcessPoolExecutor(max_workers=effective_workers) as executor:
+                    futures = {
+                        executor.submit(_load_image_worker, arg): idx
+                        for idx, arg in enumerate(worker_args)
+                    }
+                    for fut in as_completed(futures):
+                        idx = futures[fut]
+                        try:
+                            ok, path, img_bytes, err, is_oom = fut.result()
+                            if ok and img_bytes is not None:
+                                target_idx = path_to_idx[path]
+                                images[target_idx] = pil.open(io.BytesIO(img_bytes))
+                                images[target_idx].load()
+                            elif is_oom:
+                                oom_retry_indices.add(path_to_idx[path])
+                            else:
+                                failed_non_oom_indices.add(path_to_idx[path])
+                                errors.append(f"{path}: {err}")
+                        except BrokenProcessPool:
+                            pool_broken = True
+                            break
+                        except Exception as exc:
+                            oom_retry_indices.add(idx)
+            except BrokenProcessPool:
+                pool_broken = True
+
+            if pool_broken:
+                for i in range(len(img_paths)):
+                    if images[i] is None and i not in failed_non_oom_indices:
+                        oom_retry_indices.add(i)
+
+            if oom_retry_indices:
+                # Worker processes have exited; reclaim memory before retrying 1 by 1
+                gc.collect()
+                self._decode_sequential_into(
+                    sorted(oom_retry_indices),
+                    img_paths,
+                    images,
+                    errors,
+                    psd_first_layer_only,
+                )
 
         if errors:
             # Close any successfully loaded images before raising
