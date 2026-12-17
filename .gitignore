@@ -15,3 +15,6 @@ Waifu2X.zip
 venv/
 release_*.md
 scratch/
+kakao_cookies.json
+kakao_profile_uc/
+ridibooks_profile_uc/

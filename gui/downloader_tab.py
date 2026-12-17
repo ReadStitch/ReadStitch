@@ -84,6 +84,8 @@ class DownloadThread(QThread):
                     return n_str
 
             last_chap_name = ""
+            successful_chapters = 0
+            chapter_errors = []
             for i, chap_url in enumerate(self.chapters):
                 import re
                 
@@ -129,11 +131,19 @@ class DownloadThread(QThread):
                     if count == 0:
                         raise Exception(f"Nenhuma imagem encontrada ou erro ao baixar {chap_name}.")
                     
+                    successful_chapters += 1
                     self.log.emit(f"✓ {chap_name}: {count} imagens salvas.")
                 except Exception as e:
+                    err_msg = f"{chap_name}: {str(e)}"
+                    chapter_errors.append(err_msg)
                     self.log.emit(f"⚠️ Erro em {chap_name}: {str(e)}. Pulando para o próximo...")
                     
                 self.progress.emit(i + 1, total)
+
+            if successful_chapters == 0:
+                details = "\n".join(chapter_errors[:5]) if chapter_errors else "Nenhuma imagem foi baixada."
+                self.error.emit(f"Nenhum capítulo pôde ser baixado:\n{details}")
+                return
                 
             if total == 1:
                 final_path = os.path.join(self.output_dir, last_chap_name)
@@ -302,6 +312,8 @@ class DownloaderController(QObject):
             site = "KakaoPage"
         elif "toomics.com" in url_lower:
             site = "Toomics"
+        elif "ridibooks.com" in url_lower:
+            site = "Ridibooks"
         elif "asura" in url_lower:
             site = "Asura Scans"
         else:

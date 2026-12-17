@@ -19,6 +19,7 @@ from .en.toomics_scraper import ToomicsScraper
 
 from .kr.kakao_scraper import KakaoScraper
 from .kr.naver_scraper import NaverScraper
+from .kr.ridibooks_scraper import RidibooksScraper
 
 from .jp.piccoma_scraper import PiccomaScraper
 from .jp.comicwalker_scraper import ComicWalkerScraper
@@ -102,6 +103,8 @@ def get_scraper_for_url(url):
         return GenzScraper()
     elif 'comic.naver.com' in url_lower:
         return NaverScraper()
+    elif 'ridibooks.com' in url_lower:
+        return RidibooksScraper()
     elif 'roliascan' in url_lower:
         return RoliascanScraper()
     elif 'mangadex.org' in url_lower or 'mangadex' in url_lower:

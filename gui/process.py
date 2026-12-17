@@ -1,4 +1,5 @@
 """GUI stitch process with controlled parallelism."""
+from collections import deque
 import gc
 import concurrent.futures
 import os
@@ -27,6 +28,7 @@ from core.utils.image_utils import (
     ensure_max_slice_segment,
     is_dimension_error,
 )
+from core.utils.memory_guard import MemoryGate
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
 _COMICZIP_SCRIPT = os.path.join(_PROJECT_ROOT, "scripts", "comiczip.py")
@@ -640,61 +642,89 @@ class GuiStitchProcess:
         cancel_event = threading.Event()
 
         completed = 0
+        pending_dirs = deque(input_dirs)
+        in_flight: dict[concurrent.futures.Future, object] = {}
+        gate = MemoryGate()
+        announced_pause = False
 
         # Use ThreadPoolExecutor - safer than ProcessPoolExecutor
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(
-                    _process_work_directory, d, snap,
-                    psd_first_layer_only=psd_first_layer_only,
-                    cancel_event=cancel_event,
-                    disable_postprocess=disable_postprocess,
-                    disable_comiczip=disable_comiczip,
-                    inner_max_workers=1,
-                ): d
-                for d in input_dirs
-            }
-
-            for fut in concurrent.futures.as_completed(futures):
-                work_dir = futures[fut]
-                try:
-                    dir_path, img_count, stage_seconds, retry_count, wm_details = fut.result()
-                    completed += 1
-                    dirname = os.path.basename(dir_path) or dir_path
-                    msg = f"Working - [{completed}/{total}] Done: {dirname} ({img_count} imgs)"
-                    benchmark.add_directory(
-                        input_path=work_dir.input_path,
-                        output_path=work_dir.output_path,
-                        image_count=img_count,
-                        retries=retry_count,
-                        stage_seconds=stage_seconds,
-                        success=True,
-                        details={"watermark": wm_details},
+            while pending_dirs or in_flight:
+                while (
+                    pending_dirs
+                    and not cancel_event.is_set()
+                    and gate.can_dispatch(len(in_flight), max_workers)
+                ):
+                    d = pending_dirs.popleft()
+                    fut = executor.submit(
+                        _process_work_directory, d, snap,
+                        psd_first_layer_only=psd_first_layer_only,
+                        cancel_event=cancel_event,
+                        disable_postprocess=disable_postprocess,
+                        disable_comiczip=disable_comiczip,
+                        inner_max_workers=1,
                     )
-                except Exception as exc:
-                    cancel_event.set()
-                    dirname = os.path.basename(work_dir.input_path) or work_dir.input_path
-                    msg = f"Working - Failed: {dirname} -> {exc}"
-                    benchmark.add_directory(
-                        input_path=work_dir.input_path,
-                        output_path=work_dir.output_path,
-                        image_count=0,
-                        retries=0,
-                        stage_seconds={},
-                        success=False,
-                        error=str(exc),
-                    )
-                    status_func(int(base_pct), msg)
-                    for pending in futures:
-                        if pending is not fut:
-                            pending.cancel()
-                    raise RuntimeError(msg) from exc
+                    in_flight[fut] = d
 
-                progress = base_pct + (100.0 - base_pct) * (completed / total)
-                status_func(int(progress), msg)
-                
-                # Force garbage collection between directories
-                gc.collect()
+                if not in_flight:
+                    break
+
+                if pending_dirs and gate.is_paused and not announced_pause:
+                    announced_pause = True
+                    mem = gate.last_status
+                    ram_info = f" ({mem.memory_load_pct}%)" if mem else ""
+                    progress = base_pct + (100.0 - base_pct) * (completed / total)
+                    status_func(
+                        int(progress),
+                        f"Working - [{completed}/{total}] RAM alta{ram_info}, aguardando {len(in_flight)} pasta(s) em andamento...",
+                    )
+                elif not gate.is_paused:
+                    announced_pause = False
+
+                done, _ = concurrent.futures.wait(
+                    in_flight.keys(),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+
+                for fut in done:
+                    work_dir = in_flight.pop(fut)
+                    try:
+                        dir_path, img_count, stage_seconds, retry_count, wm_details = fut.result()
+                        completed += 1
+                        dirname = os.path.basename(dir_path) or dir_path
+                        msg = f"Working - [{completed}/{total}] Done: {dirname} ({img_count} imgs)"
+                        benchmark.add_directory(
+                            input_path=work_dir.input_path,
+                            output_path=work_dir.output_path,
+                            image_count=img_count,
+                            retries=retry_count,
+                            stage_seconds=stage_seconds,
+                            success=True,
+                            details={"watermark": wm_details},
+                        )
+                    except Exception as exc:
+                        cancel_event.set()
+                        dirname = os.path.basename(work_dir.input_path) or work_dir.input_path
+                        msg = f"Working - Failed: {dirname} -> {exc}"
+                        benchmark.add_directory(
+                            input_path=work_dir.input_path,
+                            output_path=work_dir.output_path,
+                            image_count=0,
+                            retries=0,
+                            stage_seconds={},
+                            success=False,
+                            error=str(exc),
+                        )
+                        status_func(int(base_pct), msg)
+                        for pending_fut in in_flight:
+                            pending_fut.cancel()
+                        raise RuntimeError(msg) from exc
+
+                    progress = base_pct + (100.0 - base_pct) * (completed / total)
+                    status_func(int(progress), msg)
+
+                    # Force garbage collection between directories
+                    gc.collect()
 
         elapsed = time() - start_time
         benchmark_file = benchmark.write_json(file_prefix="benchmark", total_elapsed_s=elapsed)

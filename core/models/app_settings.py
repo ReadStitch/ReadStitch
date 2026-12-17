@@ -58,6 +58,8 @@ class AppSettings:
     kakao_password: str = ""
     toomics_email: str = ""
     toomics_password: str = ""
+    ridibooks_email: str = ""
+    ridibooks_password: str = ""
     last_login_site: str = "Piccoma"
 
     gemini_api_key: str = ""

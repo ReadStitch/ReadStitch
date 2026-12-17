@@ -577,6 +577,7 @@ _LOGIN_SITE_KEYS: dict[str, tuple[str, str]] = {
     "TakeComic": ("takecomic_email", "takecomic_password"),
     "KakaoPage": ("kakao_email", "kakao_password"),
     "Toomics": ("toomics_email", "toomics_password"),
+    "Ridibooks": ("ridibooks_email", "ridibooks_password"),
 }
 
 

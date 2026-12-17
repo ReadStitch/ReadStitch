@@ -1,9 +1,15 @@
 """Image loading and saving with controlled parallelism."""
-import ctypes
+from collections import deque
 import gc
 import io
 import os
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import cpu_count
 
@@ -14,43 +20,14 @@ from psd_tools import PSDImage
 from ..models import WorkDirectory
 from .global_logger import logFunc
 from ..utils.constants import PHOTOSHOP_FILE_TYPES
+from ..utils.memory_guard import MemoryGate
 
 
 _MAX_PIL_IMAGE_DIMENSION = 30000
 # Limit workers to prevent system overload
 _MAX_LOAD_WORKERS_LIMIT = 16
-_MAX_PSD_LOAD_WORKERS_LIMIT = 3
-_PSD_ESTIMATED_RAM_BYTES = int(1.5 * 1024 * 1024 * 1024)  # ~1.5 GB per concurrent PSD composite
-_PSD_MIN_FREE_RAM_RESERVE_BYTES = int(1.5 * 1024 * 1024 * 1024)  # Keep ~1.5 GB headroom for OS/app
 _MAX_SAVE_WORKERS_LIMIT = 20
 _DEFAULT_TIMEOUT_SECONDS = 5  # 5 seconds per operation
-
-
-def _get_available_memory_bytes() -> int | None:
-    """Return available physical memory in bytes on Windows, or None if unavailable."""
-    if os.name != "nt":
-        return None
-    try:
-        class _MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        status = _MEMORYSTATUSEX()
-        status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return int(status.ullAvailPhys)
-    except Exception:
-        return None
-    return None
 
 
 def _read_int_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -187,35 +164,6 @@ class ImageHandler:
             maximum=9,
         )
 
-    def _resolve_load_workers(self, img_paths: list[str]) -> int:
-        """Choose a safe number of load workers, throttling PSD/PSB folders by RAM."""
-        if not img_paths:
-            return 1
-
-        workers = max(1, min(self.max_workers, len(img_paths)))
-        has_psd = any(
-            os.path.splitext(p)[1].lower() in PHOTOSHOP_FILE_TYPES
-            for p in img_paths
-        )
-        if not has_psd:
-            return workers
-
-        psd_limit = _read_int_env(
-            "ReadStitch_PSD_LOAD_WORKERS",
-            default=_MAX_PSD_LOAD_WORKERS_LIMIT,
-            minimum=1,
-            maximum=_MAX_LOAD_WORKERS_LIMIT,
-        )
-        workers = min(workers, psd_limit)
-
-        avail_bytes = _get_available_memory_bytes()
-        if avail_bytes is not None:
-            usable = max(0, avail_bytes - _PSD_MIN_FREE_RAM_RESERVE_BYTES)
-            ram_workers = max(1, usable // _PSD_ESTIMATED_RAM_BYTES)
-            workers = min(workers, ram_workers)
-
-        return max(1, workers)
-
     @staticmethod
     def _decode_sequential_into(
         indices: list[int],
@@ -244,12 +192,14 @@ class ImageHandler:
         workdirectory: WorkDirectory,
         psd_first_layer_only: bool = False,
     ) -> list[pil.Image]:
-        """Load all images in *workdirectory* with memory-aware parallelism.
+        """Load all images in *workdirectory* with dynamic RAM backpressure.
 
         Uses ProcessPoolExecutor for multi-worker decoding (PSD compositing is
-        CPU-bound and holds the GIL), throttles concurrency for PSD/PSB folders
-        based on available RAM, and falls back to sequential in-process loading
-        for any file that hits MemoryError or worker crash.
+        CPU-bound and holds the GIL). Instead of a fixed per-type worker cap,
+        new file dispatches are dynamically paused via MemoryGate whenever
+        system RAM is under pressure so in-flight files finish and release
+        memory first. Falls back to sequential in-process loading for any file
+        that hits MemoryError or worker crash.
         Raises RuntimeError if any file is invalid/corrupted.
         """
         img_paths = [
@@ -260,7 +210,10 @@ class ImageHandler:
         images: list[pil.Image | None] = [None] * len(img_paths)
         errors: list[str] = []
 
-        effective_workers = self._resolve_load_workers(img_paths)
+        if not img_paths:
+            raise RuntimeError("No valid images could be decoded in this folder.")
+
+        effective_workers = max(1, min(self.max_workers, len(img_paths)))
 
         if effective_workers <= 1:
             self._decode_sequential_into(
@@ -271,36 +224,53 @@ class ImageHandler:
                 psd_first_layer_only,
             )
         else:
-            worker_args = [(path, psd_first_layer_only) for path in img_paths]
             path_to_idx = {path: i for i, path in enumerate(img_paths)}
             oom_retry_indices: set[int] = set()
             failed_non_oom_indices: set[int] = set()
             pool_broken = False
+            pending_indices = deque(range(len(img_paths)))
+            in_flight: dict = {}
+            gate = MemoryGate()
 
             try:
                 with ProcessPoolExecutor(max_workers=effective_workers) as executor:
-                    futures = {
-                        executor.submit(_load_image_worker, arg): idx
-                        for idx, arg in enumerate(worker_args)
-                    }
-                    for fut in as_completed(futures):
-                        idx = futures[fut]
-                        try:
-                            ok, path, img_bytes, err, is_oom = fut.result()
-                            if ok and img_bytes is not None:
-                                target_idx = path_to_idx[path]
-                                images[target_idx] = pil.open(io.BytesIO(img_bytes))
-                                images[target_idx].load()
-                            elif is_oom:
-                                oom_retry_indices.add(path_to_idx[path])
-                            else:
-                                failed_non_oom_indices.add(path_to_idx[path])
-                                errors.append(f"{path}: {err}")
-                        except BrokenProcessPool:
-                            pool_broken = True
+                    while pending_indices or in_flight:
+                        while pending_indices and gate.can_dispatch(len(in_flight), effective_workers):
+                            idx = pending_indices.popleft()
+                            fut = executor.submit(
+                                _load_image_worker,
+                                (img_paths[idx], psd_first_layer_only),
+                            )
+                            in_flight[fut] = idx
+
+                        if not in_flight:
                             break
-                        except Exception as exc:
-                            oom_retry_indices.add(idx)
+
+                        done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            idx = in_flight.pop(fut)
+                            try:
+                                ok, path, img_bytes, err, is_oom = fut.result()
+                                if ok and img_bytes is not None:
+                                    target_idx = path_to_idx[path]
+                                    images[target_idx] = pil.open(io.BytesIO(img_bytes))
+                                    images[target_idx].load()
+                                elif is_oom:
+                                    oom_retry_indices.add(path_to_idx[path])
+                                else:
+                                    failed_non_oom_indices.add(path_to_idx[path])
+                                    errors.append(f"{path}: {err}")
+                            except BrokenProcessPool:
+                                pool_broken = True
+                                break
+                            except Exception:
+                                oom_retry_indices.add(idx)
+
+                        if pool_broken:
+                            break
+
+                        if gate.is_paused:
+                            gc.collect()
             except BrokenProcessPool:
                 pool_broken = True
 
