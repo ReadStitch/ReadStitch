@@ -101,12 +101,22 @@ class ToomicsScraper(BaseScraper):
                     if (form) form.submit();
                 }
             ''', email, password)
-            time.sleep(3.5)
+            # Aguarda o redirecionamento pós-login finalizar (evita race condition com driver.get seguinte)
+            start_wait = time.time()
+            while time.time() - start_wait < 10.0:
+                cookies = driver.get_cookies()
+                has_token = any(c['name'] == 'access_token' for c in cookies)
+                current_url = (driver.current_url or '').lower()
+                if '/index/login' not in current_url:
+                    break
+                if has_token and time.time() - start_wait >= 3.0:
+                    break
+                time.sleep(0.5)
 
             # Verificar se o login foi bem sucedido
             cookies = driver.get_cookies()
             has_token = any(c['name'] == 'access_token' for c in cookies)
-            current_url = driver.current_url.lower()
+            current_url = (driver.current_url or '').lower()
 
             if has_token or '/index/login' not in current_url:
                 self._logged_in = True
@@ -116,54 +126,154 @@ class ToomicsScraper(BaseScraper):
         except Exception as e:
             logger.warning(f"[{self.name}] Falha durante o processo de login: {e}")
 
+    def _has_credentials(self) -> bool:
+        email, password = ("", "")
+        if self.credentials:
+            email, password = self.credentials
+        if not email or not password:
+            try:
+                from core.services.settings_handler import SettingsHandler
+                settings = SettingsHandler()
+                email = email or settings.load("toomics_email", "") or ""
+                password = password or settings.load("toomics_password", "") or ""
+            except Exception:
+                pass
+        return bool((email or "").strip() and (password or "").strip())
+
+    def _fetch_episodes_http(self, series_url: str, lang: str):
+        """Tenta listar os capítulos direto via HTTP (muito mais rápido que abrir o Chrome)."""
+        try:
+            import requests
+            from bs4 import BeautifulSoup
+
+            session = requests.Session()
+            session.headers.update({
+                "User-Agent": self.headers.get(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            })
+            session.cookies.set("content_display", "A", domain="toomics.com")
+
+            resp = session.get(series_url, timeout=25)
+            if resp.status_code != 200:
+                return None
+
+            # Se redirecionou para verificação de idade, envia POST set_display=A e refaz
+            if "age_verification" in (resp.url or "").lower():
+                session.post(
+                    f"{self.base_url}/{lang}/index/set_display",
+                    data={"display": "A", "return_url": series_url},
+                    headers={"Referer": resp.url, "X-Requested-With": "XMLHttpRequest"},
+                    timeout=15,
+                )
+                resp = session.get(series_url, timeout=25)
+                if resp.status_code != 200:
+                    return None
+
+            soup = BeautifulSoup(resp.text, "html.parser")
+            items = soup.select("ol.list-ep li")
+            if not items:
+                return None
+
+            # Captura título da série
+            og = soup.select_one('meta[property="og:title"]')
+            title = (og.get("content") if og else "") or (soup.title.string if soup.title else "") or ""
+            title = title.replace("Toomics -", "").replace("- Toomics", "").strip()
+            if title:
+                self.series_title = title
+
+            raw_episodes = []
+            for li in items:
+                link = li.select_one("a.js-episode-link") or li.select_one("a")
+                num_el = li.select_one(".cell-num")
+                onclick = (link.get("onclick") or "") if link else ""
+                href = (link.get("href") or "") if link else ""
+                is_lock = bool(li.select_one(".lock, .sp-lock, .coin-type5, em.cointype05")) or ("popupForStat" in onclick)
+                raw_episodes.append({
+                    "num": num_el.get_text(strip=True) if num_el else "",
+                    "isLock": is_lock,
+                    "onclick": onclick,
+                    "href": href,
+                })
+            return raw_episodes
+        except Exception as e:
+            logger.debug(f"[{self.name}] Listagem HTTP rápida falhou, usando fallback Chrome: {e}")
+            return None
+
     def get_chapter_groups(self, series_url: str) -> Dict[str, List[str]]:
         # Caso seja uma URL direta de capítulo/episódio
         if "/webtoon/detail/" in series_url:
             return {"Padrão": [series_url]}
 
         lang = self._extract_lang(series_url)
-        driver = get_uc_driver()
 
-        self._login_if_needed(driver, lang)
+        # Via rápida: tenta listar episódios por HTTP puro (~1-3s, sem abrir Chrome)
+        raw_episodes = self._fetch_episodes_http(series_url, lang)
 
-        logger.info(f"[{self.name}] Carregando página da série: {series_url}")
-        driver.get(series_url)
-        time.sleep(2.5)
+        if not raw_episodes:
+            driver = get_uc_driver()
+            self._login_if_needed(driver, lang)
 
-        self._handle_age_verification(driver, series_url)
+            logger.info(f"[{self.name}] Carregando página da série: {series_url}")
+            toon_match = re.search(r'/toon/(\d+)', series_url)
+            toon_id = toon_match.group(1) if toon_match else ""
 
-        # Captura o título da série
-        try:
-            page_info = driver.execute_script('''
-                const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '';
-                const h1 = document.querySelector('h1, h2.title, .ep-header h2, .ep-header .title')?.innerText || '';
-                return { ogTitle: ogTitle, h1: h1, title: document.title };
+            def _load_and_wait_episodes():
+                driver.get(series_url)
+                deadline = time.time() + 12.0
+                while time.time() < deadline:
+                    curr = (driver.current_url or '').lower()
+                    if 'age_verification' in curr:
+                        self._handle_age_verification(driver, series_url)
+                        time.sleep(1.5)
+                        continue
+                    count = driver.execute_script("return document.querySelectorAll('ol.list-ep li').length;") or 0
+                    if count > 0:
+                        return count
+                    time.sleep(0.5)
+                self._handle_age_verification(driver, series_url)
+                time.sleep(1.5)
+                return driver.execute_script("return document.querySelectorAll('ol.list-ep li').length;") or 0
+
+            ep_count = _load_and_wait_episodes()
+            if ep_count == 0 or (toon_id and toon_id not in (driver.current_url or '')):
+                logger.info(f"[{self.name}] Recarregando página da série (URL atual: {driver.current_url})...")
+                _load_and_wait_episodes()
+
+            # Captura o título da série
+            try:
+                page_info = driver.execute_script('''
+                    const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '';
+                    const h1 = document.querySelector('h1, h2.title, .ep-header h2, .ep-header .title')?.innerText || '';
+                    return { ogTitle: ogTitle, h1: h1, title: document.title };
+                ''')
+                title = page_info.get('ogTitle') or page_info.get('h1') or page_info.get('title') or ''
+                title = title.replace('Toomics -', '').replace('- Toomics', '').strip()
+                if title:
+                    self.series_title = title
+                    logger.info(f"[{self.name}] Título identificado: {self.series_title}")
+            except Exception as e:
+                logger.debug(f"[{self.name}] Não foi possível obter título: {e}")
+
+            # Extração dos episódios
+            raw_episodes = driver.execute_script('''
+                const items = Array.from(document.querySelectorAll('ol.list-ep li'));
+                return items.map(li => {
+                    const link = li.querySelector('a.js-episode-link') || li.querySelector('a');
+                    const num = li.querySelector('.cell-num')?.innerText?.trim() || '';
+                    const onclick = link ? (link.getAttribute('onclick') || '') : '';
+                    const href = link ? (link.getAttribute('href') || '') : '';
+                    const isLock = !!li.querySelector('.lock, .sp-lock, .coin-type5, em.cointype05') || onclick.includes('popupForStat');
+                    return {
+                        num: num,
+                        isLock: isLock,
+                        onclick: onclick,
+                        href: href
+                    };
+                });
             ''')
-            title = page_info.get('ogTitle') or page_info.get('h1') or page_info.get('title') or ''
-            title = title.replace('Toomics -', '').replace('- Toomics', '').strip()
-            if title:
-                self.series_title = title
-                logger.info(f"[{self.name}] Título identificado: {self.series_title}")
-        except Exception as e:
-            logger.debug(f"[{self.name}] Não foi possível obter título: {e}")
-
-        # Extração dos episódios
-        raw_episodes = driver.execute_script('''
-            const items = Array.from(document.querySelectorAll('ol.list-ep li'));
-            return items.map(li => {
-                const link = li.querySelector('a.js-episode-link') || li.querySelector('a');
-                const num = li.querySelector('.cell-num')?.innerText?.trim() || '';
-                const onclick = link ? (link.getAttribute('onclick') || '') : '';
-                const href = link ? (link.getAttribute('href') || '') : '';
-                const isLock = !!li.querySelector('.lock, .sp-lock, .coin-type5, em.cointype05') || onclick.includes('popupForStat');
-                return {
-                    num: num,
-                    isLock: isLock,
-                    onclick: onclick,
-                    href: href
-                };
-            });
-        ''')
 
         if not raw_episodes:
             raise Exception("Nenhum episódio encontrado na página do Toomics.")
@@ -196,9 +306,9 @@ class ToomicsScraper(BaseScraper):
         all_chapters.sort(key=extract_num)
         free_chapters.sort(key=extract_num)
 
-        # Se houver capítulos bloqueados e o usuário não tiver autenticado
+        # Se houver capítulos bloqueados, prioriza "Todos" se o usuário tem login/credenciais
         if free_chapters and len(free_chapters) < len(all_chapters):
-            if self._logged_in:
+            if self._logged_in or self._has_credentials():
                 self.preferred_group = "Todos"
                 return {
                     "Todos": all_chapters,
@@ -232,6 +342,15 @@ class ToomicsScraper(BaseScraper):
         time.sleep(2.5)
 
         self._handle_age_verification(driver, chapter_url)
+
+        # Verificar se o servidor do Toomics retornou erro Cloudflare 5xx (ex.: 522/524)
+        cf_err = driver.execute_script('''
+            const t = (document.title || '') + ' ' + ((document.body && document.body.innerText) || '').slice(0, 400);
+            const m = t.match(/Error code (5\\d\\d)/i);
+            return m ? m[1] : '';
+        ''')
+        if cf_err:
+            raise Exception(f"O servidor do Toomics está fora do ar/lento no momento (Cloudflare Error {cf_err}). Tente novamente em alguns minutos.")
 
         # Verificar se redirecionou para tela de login ou popup de registro
         current_url = driver.current_url.lower()
