@@ -19,7 +19,7 @@ from psd_tools import PSDImage
 
 from ..models import WorkDirectory
 from .global_logger import logFunc
-from ..utils.constants import PHOTOSHOP_FILE_TYPES
+from ..utils.constants import PHOTOSHOP_FILE_TYPES, SUPPORTED_IMG_TYPES
 from ..utils.memory_guard import MemoryGate
 
 
@@ -342,6 +342,23 @@ class ImageHandler:
         workdirectory.output_files.append(file_name)
         return file_name
 
+    @staticmethod
+    def _clean_stale_output_images(workdirectory: WorkDirectory) -> None:
+        """Remove pre-existing top-level image files from output_path before saving."""
+        output_abs = os.path.normcase(os.path.abspath(workdirectory.output_path))
+        input_abs = os.path.normcase(os.path.abspath(workdirectory.input_path))
+        if output_abs == input_abs:
+            return
+        if not os.path.isdir(workdirectory.output_path):
+            return
+        with os.scandir(workdirectory.output_path) as entries:
+            for entry in entries:
+                if entry.is_file() and entry.name.lower().endswith(SUPPORTED_IMG_TYPES):
+                    try:
+                        os.remove(entry.path)
+                    except FileNotFoundError:
+                        pass
+
     def save_all(
         self,
         workdirectory: WorkDirectory,
@@ -351,6 +368,8 @@ class ImageHandler:
     ) -> WorkDirectory:
         """Save all images using threads (I/O-bound, no serialization overhead)."""
         os.makedirs(workdirectory.output_path, exist_ok=True)
+        self._clean_stale_output_images(workdirectory)
+        workdirectory.output_files.clear()
 
         def _effective_format_for(img: pil.Image) -> str:
             if img_format.lower() in (".jpg", ".jpeg") and _should_fallback_from_jpeg(img):

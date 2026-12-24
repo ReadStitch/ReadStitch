@@ -6,6 +6,7 @@ import threading
 from typing import Any, Callable, List, Optional, Tuple
 
 import numpy as np
+from natsort import natsorted
 from PIL import Image, ImageStat
 from core.services.global_logger import logFunc
 
@@ -866,7 +867,7 @@ class WatermarkService:
             self._dbg(f"process_chapter_folder aborted: invalid chapter_path='{chapter_path}'")
             return False
         
-        images = sorted([
+        images = natsorted([
             f for f in os.listdir(chapter_path) 
             if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".avif"))
         ])
